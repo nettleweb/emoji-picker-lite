@@ -4,15 +4,13 @@
 	"license": "SEE LICENSE IN LICENSE.md",
 	"version": "0.1.0",
 	"homepage": "https://github.com/nettleweb/emoji-picker-lite",
-	"description": "A super lightweight emoji picker with minimal code",
+	"description": "A super lightweight HTML emoji picker library with minimal code, written in JS with zero dependencies.",
 	"type": "module",
-	"main": "main.js",
+	"main": "./src/main.js",
 	"types": "./types/types.d.ts",
 	"files": [
 		"/src/",
-		"/types/",
-		"main.js",
-		"package.json"
+		"/types/"
 	],
 	"bugs": {
 		"url": "https://github.com/nettleweb/emoji-picker-lite/issues",

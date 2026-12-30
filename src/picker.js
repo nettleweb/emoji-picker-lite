@@ -970,8 +970,8 @@ function createRoot(shadowRoot, props) {
 
 	createEffect(() => {
 		state.pickerStyle = `
-			--num-groups: ${state.groups.length}; 
-			--indicator-opacity: ${state.searchMode ? 0 : 1}; 
+			--num-groups: ${state.groups.length};
+			--indicator-opacity: ${state.searchMode ? 0 : 1};
 			--num-skintones: ${NUM_SKIN_TONES};`;
 	});
 
@@ -1523,7 +1523,7 @@ const PROPS = [
 // Styles injected ourselves, so we can declare the FONT_FAMILY variable in one place
 const EXTRA_STYLES = `:host{--emoji-font-family:${FONT_FAMILY}}`;
 
-class PickerElement extends HTMLElement {
+export default class PickerElement extends HTMLElement {
 	constructor(props) {
 		super();
 		this.attachShadow({ mode: 'open' });
@@ -1644,5 +1644,3 @@ Object.defineProperties(PickerElement.prototype, definitions);
 if (!customElements.get('emoji-picker')) { // if already defined, do nothing (e.g. same script imported twice)
 	customElements.define('emoji-picker', PickerElement);
 }
-
-export { PickerElement as default };

@@ -865,7 +865,7 @@ async function checkForUpdates(db, dataSource) {
 	}
 }
 
-class Database {
+export default class Database {
 	constructor({ dataSource = DEFAULT_DATA_SOURCE, locale = DEFAULT_LOCALE, customEmoji = [] } = {}) {
 		this.dataSource = dataSource;
 		this.locale = locale;
@@ -1002,5 +1002,3 @@ class Database {
 		await deleteDatabase(this._dbName);
 	}
 }
-
-export { Database as default };
