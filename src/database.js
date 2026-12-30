@@ -5,7 +5,7 @@ function assertNonEmptyString(str) {
 }
 
 function assertNumber(number) {
-	if (typeof number !== 'number') {
+	if (typeof number !== 'number' || Number.isNaN(number)) {
 		throw new Error('expected a number, got: ' + number)
 	}
 }
@@ -47,10 +47,6 @@ function uniqBy(arr, func) {
 	return res
 }
 
-function uniqEmoji(emojis) {
-	return uniqBy(emojis, _ => _.unicode)
-}
-
 function initialMigration(db) {
 	function createObjectStore(name, keyPath, indexes) {
 		const store = keyPath
@@ -75,9 +71,9 @@ function initialMigration(db) {
 	});
 }
 
-const openIndexedDBRequests = {};
-const databaseCache = {};
-const onCloseListeners = {};
+const openIndexedDBRequests = new Map();
+const databaseCache = new Map();
+const onCloseListeners = new Map();
 
 function handleOpenOrDeleteReq(resolve, reject, req) {
 	// These things are almost impossible to test with fakeIndexedDB sadly
@@ -89,9 +85,10 @@ function handleOpenOrDeleteReq(resolve, reject, req) {
 }
 
 async function createDatabase(dbName) {
+	let req;
 	const db = await new Promise((resolve, reject) => {
-		const req = indexedDB.open(dbName, DB_VERSION_CURRENT);
-		openIndexedDBRequests[dbName] = req;
+		req = indexedDB.open(dbName, DB_VERSION_CURRENT);
+		openIndexedDBRequests.set(dbName, req);
 		req.onupgradeneeded = e => {
 			// Technically there is only one version, so we don't need this `if` check
 			// But if an old version of the JS is in another browser tab
@@ -104,20 +101,32 @@ async function createDatabase(dbName) {
 		};
 		handleOpenOrDeleteReq(resolve, reject, req);
 	});
-	// Handle abnormal closes, e.g. "delete database" in chrome dev tools.
-	// No need for removeEventListener, because once the DB can no longer
-	// fire "close" events, it will auto-GC.
-	// Unfortunately cannot test in fakeIndexedDB: https://github.com/dumbmatter/fakeIndexedDB/issues/50
+	if (openIndexedDBRequests.get(dbName) !== req) {
+		db.close();
+		throw new Error('Database closed while opening');
+	}
+	// Handle abnormal closes, e.g. "delete database" in chrome dev tools,
+	// and version changes / deletes initiated from other tabs.
 	/* istanbul ignore next */
 	db.onclose = () => closeDatabase(dbName);
+	/* istanbul ignore next */
+	db.onversionchange = () => closeDatabase(dbName);
 	return db
 }
 
 function openDatabase(dbName) {
-	if (!databaseCache[dbName]) {
-		databaseCache[dbName] = createDatabase(dbName);
+	let cached = databaseCache.get(dbName);
+	if (!cached) {
+		cached = createDatabase(dbName).catch(err => {
+			if (databaseCache.get(dbName) === cached) {
+				databaseCache.delete(dbName);
+				openIndexedDBRequests.delete(dbName);
+			}
+			throw err
+		});
+		databaseCache.set(dbName, cached);
 	}
-	return databaseCache[dbName]
+	return cached
 }
 
 function dbPromise(db, storeName, readOnlyOrReadWrite, cb) {
@@ -136,16 +145,22 @@ function dbPromise(db, storeName, readOnlyOrReadWrite, cb) {
 		txn.oncomplete = () => resolve(res);
 		/* istanbul ignore next */
 		txn.onerror = () => reject(txn.error);
+		/* istanbul ignore next */
+		txn.onabort = () => reject(txn.error || new Error('IDB transaction aborted'));
 	})
 }
 
 function closeDatabase(dbName) {
-	// close any open requests
-	const req = openIndexedDBRequests[dbName];
-	const db = req && req.result;
+	// delete from caches first to avoid re-entrancy issues in close listeners
+	const req = openIndexedDBRequests.get(dbName);
+	const listeners = onCloseListeners.get(dbName);
+	openIndexedDBRequests.delete(dbName);
+	databaseCache.delete(dbName);
+	onCloseListeners.delete(dbName);
+
+	const db = req && req.readyState === 'done' ? req.result : undefined;
 	if (db) {
 		db.close();
-		const listeners = onCloseListeners[dbName];
 		/* istanbul ignore else */
 		if (listeners) {
 			for (const listener of listeners) {
@@ -153,9 +168,6 @@ function closeDatabase(dbName) {
 			}
 		}
 	}
-	delete openIndexedDBRequests[dbName];
-	delete databaseCache[dbName];
-	delete onCloseListeners[dbName];
 }
 
 function deleteDatabase(dbName) {
@@ -171,41 +183,57 @@ function deleteDatabase(dbName) {
 // However, it doesn't occur with the normal "close" event, so we handle that separately.
 // https://www.w3.org/TR/IndexedDB/#close-a-database-connection
 function addOnCloseListener(dbName, listener) {
-	let listeners = onCloseListeners[dbName];
+	let listeners = onCloseListeners.get(dbName);
 	if (!listeners) {
-		listeners = onCloseListeners[dbName] = [];
+		listeners = new Set();
+		onCloseListeners.set(dbName, listeners);
 	}
-	listeners.push(listener);
+	listeners.add(listener);
 }
 
 // list of emoticons that don't match a simple \W+ regex
 // extracted using:
 // require('emoji-picker-element-data/en/emojibase/data.json').map(_ => _.emoticon).filter(Boolean).filter(_ => !/^\W+$/.test(_))
 const irregularEmoticons = new Set([
-	':D', 'XD', ":'D", 'O:)',
-	':X', ':P', ';P', 'XP',
-	':L', ':Z', ':j', '8D',
-	'XO', '8)', ':B', ':O',
-	':S', ":'o", 'Dx', 'X(',
-	'D:', ':C', '>0)', ':3',
-	'</3', '<3', '\\M/', ':E',
+	':d', 'xd', ":'d", 'o:)',
+	':x', ':p', ';p', 'xp',
+	':l', ':z', ':j', '8d',
+	'xo', '8)', ':b', ':o',
+	':s', ":'o", 'dx', 'x(',
+	'd:', ':c', '>0)', ':3',
+	'</3', '<3', '\\m/', ':e',
 	'8#'
 ]);
 
-function extractTokens(str) {
-	return str
-		.split(/[\s_]+/)
-		.map(word => {
-			if (!word.match(/\w/) || irregularEmoticons.has(word)) {
-				// for pure emoticons like :) or :-), just leave them as-is
-				return word.toLowerCase()
-			}
+const WORD_CHAR_RE = /\w/;
+const SPLIT_TOKENS_RE = /[\s_]+/;
+const STRIP_PUNCTUATION_RE = /[)(:,]/g;
+const CURLY_APOSTROPHE_RE = /’/g;
 
-			return word
-				.replace(/[)(:,]/g, '')
-				.replace(/’/g, "'")
-				.toLowerCase()
-		}).filter(Boolean)
+function extractTokens(str) {
+	if (typeof str !== 'string') {
+		return []
+	}
+	const words = str.split(SPLIT_TOKENS_RE);
+	const res = [];
+	for (const word of words) {
+		if (!word) {
+			continue
+		}
+		const lower = word.toLowerCase();
+		if (!WORD_CHAR_RE.test(lower) || irregularEmoticons.has(lower)) {
+			// for pure emoticons like :) or :-), just leave them as-is
+			res.push(lower);
+		} else {
+			const cleaned = lower
+				.replace(STRIP_PUNCTUATION_RE, '')
+				.replace(CURLY_APOSTROPHE_RE, "'");
+			if (cleaned) {
+				res.push(cleaned);
+			}
+		}
+	}
+	return res
 }
 
 const MIN_SEARCH_TEXT_LENGTH = 2;
@@ -215,20 +243,27 @@ const MIN_SEARCH_TEXT_LENGTH = 2;
 // emoticons, where we don't want to do any tokenization (because it makes no sense to split up
 // ">:)" by the colon) but we do want to lowercase it to have consistent search results, so that
 // the user can type ':P' or ':p' and still get the same result.
-function normalizeTokens(str) {
-	return str
-		.filter(Boolean)
-		.map(_ => _.toLowerCase())
-		.filter(_ => _.length >= MIN_SEARCH_TEXT_LENGTH)
+function normalizeTokens(tokens) {
+	const res = [];
+	for (const token of tokens) {
+		if (!token) {
+			continue
+		}
+		const lower = token.toLowerCase();
+		if (lower.length >= MIN_SEARCH_TEXT_LENGTH) {
+			res.push(lower);
+		}
+	}
+	return res
 }
 
 // Transform emoji data for storage in IDB
 function transformEmojiData(emojiData) {
-	const res = emojiData.map(({ annotation, emoticon, group, order, shortcodes, skins, tags, emoji, version }) => {
+	return emojiData.map(({ annotation, emoticon, group, order, shortcodes, skins, tags, emoji, version }) => {
 		const tokens = [...new Set(
 			normalizeTokens([
-				...(shortcodes || []).map(extractTokens).flat(),
-				...(tags || []).map(extractTokens).flat(),
+				...(shortcodes ? shortcodes.flatMap(extractTokens) : []),
+				...(tags ? tags.flatMap(extractTokens) : []),
 				...extractTokens(annotation),
 				emoticon
 			])
@@ -249,18 +284,19 @@ function transformEmojiData(emojiData) {
 			res.shortcodes = shortcodes;
 		}
 		if (skins) {
-			res.skinTones = [];
-			res.skinUnicodes = [];
-			res.skinVersions = [];
-			for (const { tone, emoji, version } of skins) {
-				res.skinTones.push(tone);
-				res.skinUnicodes.push(emoji);
-				res.skinVersions.push(version);
+			const len = skins.length;
+			res.skinTones = new Array(len);
+			res.skinUnicodes = new Array(len);
+			res.skinVersions = new Array(len);
+			for (let i = 0; i < len; i++) {
+				const skin = skins[i];
+				res.skinTones[i] = skin.tone;
+				res.skinUnicodes[i] = skin.emoji;
+				res.skinVersions[i] = skin.version;
 			}
 		}
 		return res
-	});
-	return res
+	})
 }
 
 // helper functions that help compress the code better
@@ -296,15 +332,35 @@ function minBy(array, func) {
 	return minItem
 }
 
-// return an array of results representing all items that are found in each one of the arrays
-//
-
+// return an array of unique results representing all items that are found in each one of the arrays
 function findCommonMembers(arrays, uniqByFunc) {
+	if (!arrays.length) {
+		return []
+	}
+	if (arrays.length === 1) {
+		return uniqBy(arrays[0], uniqByFunc)
+	}
 	const shortestArray = minBy(arrays, _ => _.length);
+	if (!shortestArray.length) {
+		return []
+	}
+	const otherKeySets = [];
+	for (const array of arrays) {
+		if (array === shortestArray) {
+			continue
+		}
+		const keys = new Set();
+		for (const item of array) {
+			keys.add(uniqByFunc(item));
+		}
+		otherKeySets.push(keys);
+	}
+	const seen = new Set();
 	const results = [];
 	for (const item of shortestArray) {
-		// if this item is included in every array in the intermediate results, add it to the final results
-		if (!arrays.some(array => array.findIndex(_ => uniqByFunc(_) === uniqByFunc(item)) === -1)) {
+		const key = uniqByFunc(item);
+		if (!seen.has(key) && otherKeySets.every(set => set.has(key))) {
+			seen.add(key);
 			results.push(item);
 		}
 	}
@@ -360,47 +416,44 @@ async function doFullDatabaseScanForSingleResult(db, predicate) {
 }
 
 async function loadData(db, emojiData, url, eTag) {
-	try {
-		const transformedData = transformEmojiData(emojiData);
-		await dbPromise(db, [STORE_EMOJI, STORE_KEYVALUE], MODE_READWRITE, ([emojiStore, metaStore], txn) => {
-			let oldETag;
-			let oldUrl;
-			let todo = 0;
+	const transformedData = transformEmojiData(emojiData);
+	await dbPromise(db, [STORE_EMOJI, STORE_KEYVALUE], MODE_READWRITE, ([emojiStore, metaStore], txn) => {
+		let oldETag;
+		let oldUrl;
+		let todo = 0;
 
-			function checkFetched() {
-				if (++todo === 2) { // 2 requests made
-					onFetched();
-				}
+		function checkFetched() {
+			if (++todo === 2) { // 2 requests made
+				onFetched();
 			}
+		}
 
-			function onFetched() {
-				if (oldETag === eTag && oldUrl === url) {
-					// check again within the transaction to guard against concurrency, e.g. multiple browser tabs
-					return
-				}
-				// delete old data
-				emojiStore.clear();
-				// insert new data
-				for (const data of transformedData) {
-					emojiStore.put(data);
-				}
-				metaStore.put(eTag, KEY_ETAG);
-				metaStore.put(url, KEY_URL);
-				commit(txn);
+		function onFetched() {
+			if (oldETag === eTag && oldUrl === url) {
+				// check again within the transaction to guard against concurrency, e.g. multiple browser tabs
+				return
 			}
+			// delete old data
+			emojiStore.clear();
+			// insert new data
+			for (const data of transformedData) {
+				emojiStore.put(data);
+			}
+			metaStore.put(eTag, KEY_ETAG);
+			metaStore.put(url, KEY_URL);
+			commit(txn);
+		}
 
-			getIDB(metaStore, KEY_ETAG, result => {
-				oldETag = result;
-				checkFetched();
-			});
-
-			getIDB(metaStore, KEY_URL, result => {
-				oldUrl = result;
-				checkFetched();
-			});
+		getIDB(metaStore, KEY_ETAG, result => {
+			oldETag = result;
+			checkFetched();
 		});
-	} finally {
-	}
+
+		getIDB(metaStore, KEY_URL, result => {
+			oldUrl = result;
+			checkFetched();
+		});
+	});
 }
 
 async function getEmojiByGroup(db, group) {
@@ -411,43 +464,50 @@ async function getEmojiByGroup(db, group) {
 }
 
 async function getEmojiBySearchQuery(db, query) {
-	const tokens = normalizeTokens(extractTokens(query));
+	const rawTokens = normalizeTokens(extractTokens(query));
 
-	if (!tokens.length) {
+	if (!rawTokens.length) {
 		return []
 	}
+
+	// deduplicate exact tokens (all tokens except the last prefix token)
+	const lastToken = rawTokens[rawTokens.length - 1];
+	const exactTokens = [...new Set(rawTokens.slice(0, -1))];
+	const tokens = [...exactTokens, lastToken];
 
 	return dbPromise(db, STORE_EMOJI, MODE_READONLY, (emojiStore, txn, cb) => {
 		// get all results that contain all tokens (i.e. an AND query)
 		const intermediateResults = [];
 
-		const checkDone = () => {
-			if (intermediateResults.length === tokens.length) {
-				onDone();
-			}
-		};
-
 		const onDone = () => {
 			const results = findCommonMembers(intermediateResults, _ => _.unicode);
-			cb(results.sort((a, b) => a.order < b.order ? -1 : 1));
+			cb(results.sort((a, b) => a.order < b.order ? -1 : a.order > b.order ? 1 : 0));
 		};
 
+		const lastIndex = tokens.length - 1;
 		for (let i = 0; i < tokens.length; i++) {
 			const token = tokens[i];
-			const range = i === tokens.length - 1
+			const range = i === lastIndex
 				? IDBKeyRange.bound(token, token + '\uffff', false, true) // treat last token as a prefix search
 				: IDBKeyRange.only(token); // treat all other tokens as an exact match
 			getAllIDB(emojiStore.index(INDEX_TOKENS), range, result => {
 				intermediateResults.push(result);
-				checkDone();
+				if (intermediateResults.length === tokens.length) {
+					onDone();
+				}
 			});
 		}
 	})
 }
 
+function hasShortcode(emoji, lowerShortcode) {
+	return Boolean(emoji.shortcodes && emoji.shortcodes.some(s => s.toLowerCase() === lowerShortcode))
+}
+
 // This could have been implemented as an IDB index on shortcodes, but it seemed wasteful to do that
 // when we can already query by tokens and this will give us what we're looking for 99.9% of the time
 async function getEmojiByShortcode(db, shortcode) {
+	const lowerShortcode = shortcode.toLowerCase();
 	const emojis = await getEmojiBySearchQuery(db, shortcode);
 
 	// In very rare cases (e.g. the shortcode "v" as in "v for victory"), we cannot search because
@@ -456,14 +516,10 @@ async function getEmojiByShortcode(db, shortcode) {
 	// index on shortcodes.
 
 	if (!emojis.length) {
-		const predicate = _ => ((_.shortcodes || []).includes(shortcode.toLowerCase()));
-		return (await doFullDatabaseScanForSingleResult(db, predicate)) || null
+		return (await doFullDatabaseScanForSingleResult(db, _ => hasShortcode(_, lowerShortcode))) || null
 	}
 
-	return emojis.filter(_ => {
-		const lowerShortcodes = (_.shortcodes || []).map(_ => _.toLowerCase());
-		return lowerShortcodes.includes(shortcode.toLowerCase())
-	})[0] || null
+	return emojis.find(_ => hasShortcode(_, lowerShortcode)) || null
 }
 
 async function getEmojiByUnicode(db, unicode) {
@@ -500,8 +556,8 @@ function incrementFavoriteEmojiCount(db, unicode) {
 }
 
 function getTopFavoriteEmoji(db, customEmojiIndex, limit) {
-	if (limit === 0) {
-		return []
+	if (!(limit > 0)) {
+		return Promise.resolve([])
 	}
 	return dbPromise(db, [STORE_FAVORITES, STORE_EMOJI], MODE_READONLY, ([favoritesStore, emojiStore], txn, cb) => {
 		const results = [];
@@ -586,12 +642,14 @@ function trie(arr, itemToTokens) {
 		const results = [];
 		// traverse
 		const queue = [currentMap];
-		while (queue.length) {
-			const currentMap = queue.shift();
-			const entriesSortedByKey = [...currentMap.entries()].sort((a, b) => a[0] < b[0] ? -1 : 1);
+		for (let qi = 0; qi < queue.length; qi++) {
+			const node = queue[qi];
+			const entriesSortedByKey = [...node.entries()].sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0);
 			for (const [key, value] of entriesSortedByKey) {
 				if (key === CODA_MARKER) { // CODA_MARKER always comes first; it's the empty string
-					results.push(...value);
+					for (const item of value) {
+						results.push(item);
+					}
 				} else {
 					queue.push(value);
 				}
@@ -603,30 +661,35 @@ function trie(arr, itemToTokens) {
 	return search
 }
 
-const requiredKeys$1 = [
+const requiredCustomEmojiKeys = [
 	'name',
 	'url'
 ];
 
 function assertCustomEmojis(customEmojis) {
-	const isArray = customEmojis && Array.isArray(customEmojis);
-	const firstItemIsFaulty = isArray &&
-		customEmojis.length &&
-		(!customEmojis[0] || requiredKeys$1.some(key => !(key in customEmojis[0])));
-	if (!isArray || firstItemIsFaulty) {
+	if (!Array.isArray(customEmojis)) {
 		throw new Error('Custom emojis are in the wrong format')
 	}
+	for (const item of customEmojis) {
+		if (!item || typeof item !== 'object' || requiredCustomEmojiKeys.some(key => typeof item[key] !== 'string')) {
+			throw new Error('Custom emojis are in the wrong format')
+		}
+	}
+}
+
+function compareStrings(a, b) {
+	return a < b ? -1 : a > b ? 1 : 0
 }
 
 function customEmojiIndex(customEmojis) {
 	assertCustomEmojis(customEmojis);
 
-	const sortByName = (a, b) => a.name.toLowerCase() < b.name.toLowerCase() ? -1 : 1;
+	const sortByName = (a, b) => compareStrings(a.name.toLowerCase(), b.name.toLowerCase());
 
 	//
 	// all()
 	//
-	const all = customEmojis.sort(sortByName);
+	const all = [...customEmojis].sort(sortByName);
 
 	//
 	// search()
@@ -642,7 +705,7 @@ function customEmojiIndex(customEmojis) {
 		}
 		return set
 	};
-	const searchTrie = trie(customEmojis, emojiToTokens);
+	const searchTrie = trie(all, emojiToTokens);
 	const searchByExactMatch = _ => searchTrie(_, true);
 	const searchByPrefix = _ => searchTrie(_, false);
 
@@ -651,8 +714,12 @@ function customEmojiIndex(customEmojis) {
 	// Then we AND the results together
 	const search = query => {
 		const tokens = extractTokens(query);
+		if (!tokens.length) {
+			return []
+		}
+		const lastIndex = tokens.length - 1;
 		const intermediateResults = tokens.map((token, i) => (
-			(i < tokens.length - 1 ? searchByExactMatch : searchByPrefix)(token)
+			(i < lastIndex ? searchByExactMatch : searchByPrefix)(token)
 		));
 		return findCommonMembers(intermediateResults, _ => _.name).sort(sortByName)
 	};
@@ -662,10 +729,12 @@ function customEmojiIndex(customEmojis) {
 	//
 	const shortcodeToEmoji = new Map();
 	const nameToEmoji = new Map();
-	for (const customEmoji of customEmojis) {
+	for (const customEmoji of all) {
 		nameToEmoji.set(customEmoji.name.toLowerCase(), customEmoji);
-		for (const shortcode of (customEmoji.shortcodes || [])) {
-			shortcodeToEmoji.set(shortcode.toLowerCase(), customEmoji);
+		if (customEmoji.shortcodes) {
+			for (const shortcode of customEmoji.shortcodes) {
+				shortcodeToEmoji.set(shortcode.toLowerCase(), customEmoji);
+			}
 		}
 	}
 
@@ -694,22 +763,26 @@ function cleanEmoji(emoji) {
 	if (isFirefoxContentScript) {
 		emoji = structuredClone(emoji);
 	}
-	delete emoji.tokens;
-	if (emoji.skinTones) {
-		const len = emoji.skinTones.length;
-		emoji.skins = Array(len);
+	const {
+		tokens: _tokens,
+		skinTones,
+		skinUnicodes,
+		skinVersions,
+		...rest
+	} = emoji;
+	if (skinTones) {
+		const len = skinTones.length;
+		const skins = new Array(len);
 		for (let i = 0; i < len; i++) {
-			emoji.skins[i] = {
-				tone: emoji.skinTones[i],
-				unicode: emoji.skinUnicodes[i],
-				version: emoji.skinVersions[i]
+			skins[i] = {
+				tone: skinTones[i],
+				unicode: skinUnicodes[i],
+				version: skinVersions[i]
 			};
 		}
-		delete emoji.skinTones;
-		delete emoji.skinUnicodes;
-		delete emoji.skinVersions;
+		rest.skins = skins;
 	}
-	return emoji
+	return rest
 }
 
 function warnETag(eTag) {
@@ -727,12 +800,13 @@ const requiredKeys = [
 ];
 
 function assertEmojiData(emojiData) {
-	if (!emojiData ||
-		!Array.isArray(emojiData) ||
-		!emojiData[0] ||
-		(typeof emojiData[0] !== 'object') ||
-		requiredKeys.some(key => (!(key in emojiData[0])))) {
+	if (!Array.isArray(emojiData) || !emojiData.length) {
 		throw new Error('Emoji data is in the wrong format')
+	}
+	for (const item of emojiData) {
+		if (!item || typeof item !== 'object' || requiredKeys.some(key => !(key in item))) {
+			throw new Error('Emoji data is in the wrong format')
+		}
 	}
 }
 
@@ -760,62 +834,14 @@ async function getETagAndData(dataSource) {
 	return [eTag, emojiData]
 }
 
-// TODO: including these in blob-util.ts causes typedoc to generate docs for them,
-// even with --excludePrivate ¯\_(ツ)_/¯
-/** @private */
-/**
- * Convert an `ArrayBuffer` to a binary string.
- *
- * Example:
- *
- * ```js
- * var myString = blobUtil.arrayBufferToBinaryString(arrayBuff)
- * ```
- *
- * @param buffer - array buffer
- * @returns binary string
- */
-function arrayBufferToBinaryString(buffer) {
-	var binary = '';
-	var bytes = new Uint8Array(buffer);
-	var length = bytes.byteLength;
-	var i = -1;
-	while (++i < length) {
-		binary += String.fromCharCode(bytes[i]);
-	}
-	return binary;
-}
-/**
- * Convert a binary string to an `ArrayBuffer`.
- *
- * ```js
- * var myBuffer = blobUtil.binaryStringToArrayBuffer(binaryString)
- * ```
- *
- * @param binary - binary string
- * @returns array buffer
- */
-function binaryStringToArrayBuffer(binary) {
-	var length = binary.length;
-	var buf = new ArrayBuffer(length);
-	var arr = new Uint8Array(buf);
-	var i = -1;
-	while (++i < length) {
-		arr[i] = binary.charCodeAt(i);
-	}
-	return buf;
-}
+const textEncoder = new TextEncoder();
 
 // generate a checksum based on the stringified JSON
 async function jsonChecksum(object) {
-	const inString = JSON.stringify(object);
-	let inBuffer = binaryStringToArrayBuffer(inString);
-
+	const inBuffer = textEncoder.encode(JSON.stringify(object));
 	// this does not need to be cryptographically secure, SHA-1 is fine
 	const outBuffer = await crypto.subtle.digest('SHA-1', inBuffer);
-	const outBinString = arrayBufferToBinaryString(outBuffer);
-	const res = btoa(outBinString);
-	return res
+	return btoa(String.fromCharCode(...new Uint8Array(outBuffer)))
 }
 
 async function doCheckForUpdates(db, dataSource) {
@@ -823,17 +849,14 @@ async function doCheckForUpdates(db, dataSource) {
 	let emojiData;
 	let eTag = await getETag(dataSource);
 	if (!eTag) { // work around lack of ETag/Access-Control-Expose-Headers
-		const eTagAndData = await getETagAndData(dataSource);
-		eTag = eTagAndData[0];
-		emojiData = eTagAndData[1];
+		[eTag, emojiData] = await getETagAndData(dataSource);
 		if (!eTag) {
 			eTag = await jsonChecksum(emojiData);
 		}
 	}
-	if (await hasData(db, dataSource, eTag)); else {
+	if (!(await hasData(db, dataSource, eTag))) {
 		if (!emojiData) {
-			const eTagAndData = await getETagAndData(dataSource);
-			emojiData = eTagAndData[1];
+			[, emojiData] = await getETagAndData(dataSource);
 		}
 		await loadData(db, emojiData, dataSource, eTag);
 	}
@@ -879,21 +902,28 @@ export default class Database {
 	}
 
 	async _init() {
-		const db = this._db = await openDatabase(this._dbName);
+		try {
+			const db = await openDatabase(this._dbName);
+			this._db = db;
 
-		addOnCloseListener(this._dbName, this._clear);
-		const dataSource = this.dataSource;
-		const empty = await isEmpty(db);
+			addOnCloseListener(this._dbName, this._clear);
+			const dataSource = this.dataSource;
+			const empty = await isEmpty(db);
 
-		if (empty) {
-			await loadDataForFirstTime(db, dataSource);
-		} else { // offline-first - do an update asynchronously
-			this._lazyUpdate = checkForUpdates(db, dataSource);
+			if (empty) {
+				await loadDataForFirstTime(db, dataSource);
+			} else { // offline-first - do an update asynchronously
+				this._lazyUpdate = checkForUpdates(db, dataSource);
+			}
+		} catch (err) {
+			this._ready = undefined;
+			this._db = undefined;
+			throw err
 		}
 	}
 
 	async ready() {
-		const checkReady = async () => {
+		const checkReady = () => {
 			if (!this._ready) {
 				this._ready = this._init();
 			}
@@ -902,7 +932,6 @@ export default class Database {
 		await checkReady();
 		// There's a possibility of a race condition where the element gets added, removed, and then added again
 		// with a particular timing, which would set the _db to undefined.
-		// We *could* do a while loop here, but that seems excessive and could lead to an infinite loop.
 		if (!this._db) {
 			await checkReady();
 		}
@@ -911,14 +940,15 @@ export default class Database {
 	async getEmojiByGroup(group) {
 		assertNumber(group);
 		await this.ready();
-		return uniqEmoji(await getEmojiByGroup(this._db, group)).map(cleanEmoji)
+		// unicode is the object store primary key and group-order is non-multiEntry, so results are already unique
+		return (await getEmojiByGroup(this._db, group)).map(cleanEmoji)
 	}
 
 	async getEmojiBySearchQuery(query) {
 		assertNonEmptyString(query);
 		await this.ready();
 		const customs = this._custom.search(query);
-		const natives = uniqEmoji(await getEmojiBySearchQuery(this._db, query)).map(cleanEmoji);
+		const natives = (await getEmojiBySearchQuery(this._db, query)).map(cleanEmoji);
 		return [
 			...customs,
 			...natives
@@ -976,29 +1006,31 @@ export default class Database {
 		return this._custom.all
 	}
 
-	async _shutdown() {
-		await this.ready(); // reopen if we've already been closed/deleted
-		try {
-			await this._lazyUpdate; // allow any lazy updates to process before closing/deleting
-		} catch (err) { /* ignore network errors (offline-first) */ }
+	async _waitPending() {
+		if (this._ready) {
+			try {
+				await this._ready;
+			} catch (err) { /* ignore init/network errors during close/delete */ }
+		}
+		if (this._lazyUpdate) {
+			try {
+				await this._lazyUpdate; // allow any lazy updates to process before closing/deleting
+			} catch (err) { /* ignore network errors (offline-first) */ }
+		}
 	}
 
 	// clear references to IDB, e.g. during a close event
 	_clear() {
-		// We don't need to call removeEventListener or remove the manual "close" listeners.
-		// The memory leak tests prove this is unnecessary. It's because:
-		// 1) IDBDatabases that can no longer fire "close" automatically have listeners GCed
-		// 2) we clear the manual close listeners in databaseLifecycle.js.
 		this._db = this._ready = this._lazyUpdate = undefined;
 	}
 
 	async close() {
-		await this._shutdown();
-		await closeDatabase(this._dbName);
+		await this._waitPending();
+		closeDatabase(this._dbName);
 	}
 
 	async delete() {
-		await this._shutdown();
+		await this._waitPending();
 		await deleteDatabase(this._dbName);
 	}
 }
