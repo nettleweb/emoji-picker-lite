@@ -6,4 +6,4 @@ A fork of [`emoji-picker-element`](https://github.com/nolanlawson/emoji-picker-e
  - XHTML support
 
 ## License
-Apache 2.0, See `LICENSE.md` for more details.
+This repository is licensed under the [MITNC-1.1 License](https://git.unbioctium.com/mirror/mitnc). You are free to modify or redistribute this project under the terms stated in `LICENSE.md`.
